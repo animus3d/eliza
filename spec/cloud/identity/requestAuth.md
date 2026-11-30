@@ -320,16 +320,14 @@ on chat and speech routes. The ingress and credential counters still run. An opa
 credential with no decision yet receives a retry while a background check
 loads its account, funding and prices. The authorization deadline is the
 verified credential and funding deadline described below. A revoked credential can remain admissible until that deadline
-if refresh is delayed. Admission and each new speech window check the
-deadline at their current time. The provider boundary checks it again
-after awaiting the dispatch record and other preparation. A request cannot
-start new provider work at or after that deadline. Open speech connections
-also check their latest authoritative credential observation before sending
-new audio or text. Window admission and background monitoring supply those
-observations. An older observation cannot replace a newer one, and a
-refusal for the session is final. Control messages can finish or cancel
-earlier admitted work. When the applicable rate checks pass, a decision at
-least one second old starts a coalesced
+if refresh is delayed. Admission and each new speech window check the deadline
+at their current time. The provider boundary checks it again after preparation.
+At the deadline no new provider work starts.
+Open speech connections check the latest credential observation before
+sending new audio or text. An older observation cannot replace a newer one,
+and a refusal for the session is final. Control messages may finish or cancel
+earlier work. When the applicable rate checks pass, a decision at least one
+second old schedules a coalesced
 refresh. Issuance can request immediate
 refresh so that a new credential can replace an earlier refusal. Only an
 observation for the exact credential at or before the current time can

@@ -169,7 +169,7 @@ pure val catalogValues: Set[Catalog] = {
 pure val fundingValues: Set[Funding] = Set({ allowanceAvailable: 0, creditAvailable: 0 }, { allowanceAvailable: 0, creditAvailable: 20 }, { allowanceAvailable: 5, creditAvailable: 5 }, { allowanceAvailable: 0, creditAvailable: -1 })
 ```
 
-### A request is admitted only for a live caller under its plan limit, held under the policy's lane at its quote, and otherwise refused well formed
+### A chat request needs a live caller and must pass its applicable rate and funding checks before dispatch
 
 The output cap is the output the request allows: `max_completion_tokens`,
 else `max_tokens`, else the selected upstream model’s configured maximum
@@ -240,12 +240,12 @@ pure def lawAnAdmittedCallIsHeldAtItsQuote(ingress: R::Window, auth: RA::Admissi
 ### A connected call dispatches under the standing and lane observed for this request
 
 A cache-backed request uses the credential standing and funding lane observed
-at its single grant lookup. It starts provider work only while the
-credential and [funding deadlines](../identity/requestAuth.md) are in the
-future. If a deadline passes after the dispatch record but before provider
-work starts, the record settles at a known zero. Later lookups use refreshed standing and funding as soon as the
-background check publishes them. A standalone request reads its credential
-and lane again just before dispatch. A caller who has gone gets no answer (the log records 499), a lost
+at its single grant lookup. The [credential and funding deadlines](../identity/requestAuth.md)
+bound that decision. The provider boundary checks the deadline after
+preparation. A record for a confirmed unsent request settles at a known zero.
+Later lookups use refreshed standing and funding as soon as
+the background check publishes them. A standalone request reads its credential and lane again just
+before dispatch. A caller who has gone gets no answer (the log records 499), a lost
 credential answers what `requestAuth` answers now, a changed lane answers
 `409 billing_state_conflict`, and each releases the hold.
 

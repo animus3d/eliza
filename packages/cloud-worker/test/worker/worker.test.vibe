@@ -132,9 +132,9 @@ module cachedJourney {
   import { realtimeSpeechPerDay, utcDayStart } from "../../gen/cloud__billing__plans.effect.vibe"
   import { SecureRandom } from "effect/crypto"
   import { addCredits } from "../../src/billing/funds.vibe"
+  import { inferenceCredential } from "../../src/http/request-auth.vibe"
   import { signInWithProof } from "../../src/identity-store.vibe"
   import { cachedGraceReadOnlyCloudWorker, cloudWorker, graceCloudWorker, readOnlyCloudWorker, type CloudBindings } from "../../src/index.vibe"
-  import { inferenceCredential } from "../../src/services/inference-admission.vibe"
   import { computeRuntime, keepWorking } from "../../src/worker/canonical.vibe"
   import { storeLayer } from "../../src/store/store.vibe"
   import { serveInferenceCache } from "../support/database.ts"
@@ -422,7 +422,7 @@ module cachedJourney {
         assert.deepEqual(rows.rows, [{ outcome: "known", charged: 10 }, { outcome: "known", charged: 420 }])
       }, { timeout: 45_000, interval: 1_000 })
 
-      const runtime = await Effect.runPromise(computeRuntime(env, lifetime.waitUntil, Promise.resolve()))
+      const runtime = await Effect.runPromise(computeRuntime(env, keepWorking(lifetime), Promise.resolve()))
       const credential = inferenceCredential(bearer.authorization)
       assert.ok(credential)
       const decision = await runtime.lookup(credential)

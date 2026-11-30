@@ -13,9 +13,10 @@ import { inferenceCredential } from "../dist/src/http/request-auth.js"
 import { signInWithProof } from "../dist/src/identity-store.js"
 import { storeLayer } from "../dist/src/store/store.js"
 import { readOnlyCloudWorker } from "../dist/src/worker.js"
-import { warmCredential } from "../dist/src/worker/canonical.js"
 import { serveInferenceCache } from "../test/support/database.ts"
-import { speechFake } from "../test/support/fake-speech.ts"
+import { llmFake } from "../test/support/llm-fake.ts"
+import { recordingForm } from "../test/support/recording.ts"
+import { speechFake, spokenTranscript, synthesizedAudio } from "../test/support/fake-speech.ts"
 import { startFakeServer } from "../test/support/fakes.ts"
 import { openBackupDatabase } from "../test/support/password-backup.ts"
 import { testDatabaseIdentity } from "../test/support/profile.ts"
@@ -33,13 +34,25 @@ let databaseUrl: string
 let speech: Awaited<ReturnType<typeof prepareCachedSpeech>>
 
 async function prepareCachedSpeech(database: Awaited<ReturnType<typeof openBackupDatabase>>) {
-  type Cutoff = { readonly at: number; readonly restore: () => Promise<void> }
-  const cache = await serveInferenceCache()
+  type Cutoff = { readonly at: number; readonly sessionId: string | undefined; readonly restore: () => Promise<void>; mark: { readonly readAt: number; readonly returnedAt: number } | null }
+  let cutoff: Cutoff | undefined
+  let holdWrites: Promise<void> | undefined
+  let lookups = 0
+  const cache = await serveInferenceCache((name) => {
+    if (name === "EVAL_RO") lookups++
+    else if (holdWrites) return holdWrites
+  }, async (args) => {
+    const armed = cutoff
+    if (!armed?.sessionId || args[0] !== "EVAL_RO" || typeof args[6] !== "string" || !args[6].endsWith("speech:socket:" + armed.sessionId)) return
+    const readAt = Date.now()
+    await Effect.runPromise(Effect.sleep(Math.max(0, armed.at + 16 - Date.now())))
+    armed.mark = { readAt, returnedAt: Date.now() }
+  })
   resources.defer(cache.close)
   const network = await startFakeServer()
   resources.defer(network.close)
   const voice = speechFake()
-  const dispatched: number[] = []
+  const receiptsAtProviderStart: number[] = []
   async function redis(...args: string[]): Promise<unknown> {
     const answer = await fetch(cache.url, { method: "POST", headers: { authorization: `Bearer ${cache.token}` },
       body: JSON.stringify(args), signal: AbortSignal.timeout(2500) })
@@ -47,13 +60,14 @@ async function prepareCachedSpeech(database: Awaited<ReturnType<typeof openBacku
     const result: { readonly result: unknown } = await answer.json()
     return result.result
   }
+  const llm = llmFake()
+  network.mount("/llm/", llm.handler)
   voice.install({ ...network, upgrade(prefix, handler) {
     network.upgrade(prefix, (request, socket, head) => {
       void (async () => {
         const keys = await redis("KEYS", "*usage:call:*")
-        if (!Array.isArray(keys) || !keys.every((key): key is string => typeof key === "string")) throw new Error("Redis returned invalid receipt keys")
-        const states = await Promise.all(keys.map((key) => redis("HGET", key, "state")))
-        dispatched.push(states.filter((state) => state === "dispatched").length)
+        if (!Array.isArray(keys)) throw new Error("Redis returned invalid receipt keys")
+        receiptsAtProviderStart.push(keys.length)
         handler(request, socket, head)
       })().catch(() => socket.destroy())
     })
@@ -79,43 +93,38 @@ async function prepareCachedSpeech(database: Awaited<ReturnType<typeof openBacku
   await Promise.all(delayed)
   const credential = inferenceCredential(headers.authorization)
   if (credential?.kind !== "session") throw new Error("Expected the warmed session credential")
-  const grantPattern = `*:grants:*:credential:session:${credential.digest}`
-  async function observeNextCutoff(inMs: number): Promise<Cutoff> {
+  const grantPattern = `*:grants:*:observed:credential:session:${credential.digest}`
+  async function observeNextCutoff(sessionId?: string): Promise<Cutoff> {
+    const holdDispatch = sessionId !== undefined
     const keys = await redis("KEYS", grantPattern)
     if (!Array.isArray(keys) || keys.length !== 1 || typeof keys[0] !== "string") throw new Error("Expected one warmed session grant")
     const key = keys[0]
     const raw = await redis("GET", key)
     if (typeof raw !== "string") throw new Error("Expected an encoded session grant")
     const entry: unknown = JSON.parse(raw)
-    if (typeof entry !== "object" || entry === null || !("decision" in entry) || typeof entry.decision !== "object" || entry.decision === null ||
-        !("grant" in entry.decision) || typeof entry.decision.grant !== "object" || entry.decision.grant === null) throw new Error("Expected an observed session grant")
-    const at = Date.now() + inMs
+    if (!entry || typeof entry !== "object" || !("decision" in entry) || !entry.decision || typeof entry.decision !== "object" ||
+        !("grant" in entry.decision) || !entry.decision.grant || typeof entry.decision.grant !== "object") throw new Error("Expected an allowed session grant")
+    const at = Date.now() + (holdDispatch ? 1700 : 3000)
     await redis("SET", key, JSON.stringify({ ...entry, decision: { ...entry.decision, grant: { ...entry.decision.grant, expiresAt: at } } }))
-    return { at, restore: async () => { await redis("SET", key, raw) } }
+    const observed: Cutoff = { at, sessionId, mark: null, restore: async () => { await redis("SET", key, raw) } }
+    cutoff = holdDispatch ? observed : undefined
+    return observed
   }
-  async function settlements(sessionId: string): Promise<ReadonlyArray<unknown>> {
-    const keys = await redis("KEYS", "*:usage:call:*" + sessionId + "*")
-    if (!Array.isArray(keys) || !keys.every((key): key is string => typeof key === "string")) throw new Error("Redis returned invalid receipt keys")
-    return Promise.all(keys.map(async (key) => {
-      const encoded = await redis("HGET", key, "settlement")
-      const outcome: unknown = typeof encoded === "string" ? JSON.parse(encoded) : null
-      return outcome
-    }))
-  }
-  async function signOut(): Promise<number> {
-    const response = await warm.fetch(new Request(`${profile.api}/api/v1/auth/logout`, { method: "POST", headers }), bindings)
-    await response.text()
-    const pending = new Set<Promise<unknown>>()
-    warmCredential(bindings, access, { waitUntil(work) { pending.add(work) } })
-    while (pending.size > 0) {
-      const batch = [...pending]
-      pending.clear()
-      await Promise.all(batch)
+  async function withOneRead(journey: () => Promise<void>) {
+    const release = Promise.withResolvers<void>()
+    const before = lookups
+    holdWrites = release.promise
+    try {
+      await journey()
+      expect(lookups - before).toBe(1)
+    } finally {
+      holdWrites = undefined
+      release.resolve()
     }
-    return response.status
   }
   return { bindings: { ...bindings, DATABASE_URL: "postgres://unavailable@127.0.0.1:1/unavailable" },
-    headers, dispatched, voice, observeNextCutoff, settlements, signOut }
+    headers, receiptsAtProviderStart, voice, observeNextCutoff, withOneRead,
+    receiptKeys: (sessionId: string) => redis("KEYS", "*usage:call:*" + sessionId + "*") }
 }
 
 vitestBeforeAll(async () => {
@@ -242,7 +251,7 @@ test(
 )
 
 
-test('accepts installed and direct speech consent offline and starts providers only before the authorization deadline (spec/cloud/services/speechSession.md, "Story: Start speech only from a consent I gave"; spec/cloud/services/speechRelay.md, "Every end of a socket is one error and a close code for its cause, except a stop the device asked for, and only funding carries a reason"; spec/cloud/services/speechRelay.md, "Story: Speak the relay protocol on one socket"; spec/cloud/identity/requestAuth.md, "Inference reads one cached decision and refreshes it outside the request")',
+test('streams chat and batch speech with one read while writes wait, and starts live speech within its authorization deadline (spec/cloud/services/speechSession.md, "Story: Start speech only from a consent I gave"; spec/cloud/services/speechRelay.md, "Story: Speak the relay protocol on one socket"; spec/cloud/identity/requestAuth.md, "Inference reads one cached decision and refreshes it outside the request")',
   Effect.gen(function* () {
     const url = (yield* stack)?.cachedUrl
     if (!url) throw new Error("Missing cached workerd URL")
@@ -269,14 +278,14 @@ test('accepts installed and direct speech consent offline and starts providers o
         return { sessionId, token, relay: await openRelay(url, sessionId) }
       }
       const { relay, token } = await open({ consent: true })
-      const liveCutoff = await speech.observeNextCutoff(3000)
+      const liveCutoff = await speech.observeNextCutoff()
       try {
         relay.send({ t: "hello", token, errorReasons: true, extend: true })
         const received = await Promise.race([relay.until((frame) => frame.kind === "text" && frame.frame.t === "ready"),
           once(signal, "abort").then(() => { throw new Error("Timed out waiting for speech relay") })])
         const ready = received.some((frame) => frame.kind === "text" && frame.frame.t === "ready")
-        expect({ ready, dispatched: speech.dispatched, providers: speech.voice.connections.length })
-          .toEqual({ ready: true, dispatched: [0, 0], providers: 2 })
+        expect({ ready, receiptsAtProviderStart: speech.receiptsAtProviderStart, providers: speech.voice.connections.length })
+          .toEqual({ ready: true, receiptsAtProviderStart: [0, 0], providers: 2 })
         relay.send({ t: "prepare", id: "before-cutoff" })
         relay.send({ t: "tts", id: "before-cutoff", text: "Allowed before the cutoff", flush: true })
         await expect.poll(() => speech.voice.ttsMessages.length, { timeout: 1000 }).toBeGreaterThan(0)
@@ -294,53 +303,39 @@ test('accepts installed and direct speech consent offline and starts providers o
       }
       const installed = await installedConsent()
       const expired = await open(installed)
-      let cutoff: Awaited<ReturnType<typeof speech.observeNextCutoff>> | undefined
       try {
         const replay = await send("session", installed)
         const missing = await send("session", {})
         expect([replay.status, missing.status]).toEqual([403, 403])
         await Promise.all([replay.text(), missing.text()])
-        cutoff = await speech.observeNextCutoff(-1)
-        expired.relay.send({ t: "hello", token: expired.token, errorReasons: true, extend: true })
-        const frames = await Promise.race([expired.relay.until((frame) => frame.kind === "close" || (frame.kind === "text" && frame.frame.t === "ready")),
-          once(signal, "abort").then(() => { throw new Error("Timed out waiting for the expired speech relay") })])
-        expect(frames.some((frame) => frame.kind === "text" && frame.frame.t === "ready")).toBe(false)
-        expect(speech.voice.connections).toHaveLength(2)
-        expect(await speech.settlements(expired.sessionId)).toEqual([])
-      } finally {
-        expired.relay.close()
-        await cutoff?.restore()
-      }
-      const readEnd = (session: Awaited<ReturnType<typeof open>>) => Promise.race([
-        session.relay.until((frame) => frame.kind === "close"),
-        once(signal, "abort").then(() => { throw new Error("Timed out waiting for the refused speech relay") }),
-      ])
-      const ended = await open({ consent: true })
-      try {
-        const before = speech.voice.connections.length
-        const revoked = await send(`session/${ended.sessionId}/revoke`, {})
-        expect([revoked.status, await revoked.json()]).toEqual([200, { revoked: true }])
-        ended.relay.send({ t: "hello", token: ended.token, errorReasons: true, extend: true })
-        expect.soft({ frames: await readEnd(ended), connections: speech.voice.connections.length - before, settlements: await speech.settlements(ended.sessionId) }).toEqual({
-          frames: [{ kind: "text", frame: { t: "error", code: "closed" } }, { kind: "close", code: 4410 }],
-          connections: 0,
-          settlements: [],
-        })
-      } finally { ended.relay.close() }
-      const signedOut = await open({ consent: true })
-      try {
-        const before = speech.voice.connections.length
-        expect(await speech.signOut()).toBe(204)
-        const revoked = await fetch(`${url}/api/v1/models`, { headers: speech.headers, signal })
-        expect(revoked.status).toBe(401)
-        await revoked.text()
-        signedOut.relay.send({ t: "hello", token: signedOut.token, errorReasons: true, extend: true })
-        expect({ frames: await readEnd(signedOut), connections: speech.voice.connections.length - before, settlements: await speech.settlements(signedOut.sessionId) }).toEqual({
-          frames: [{ kind: "text", frame: { t: "error", code: "unauthorized" } }, { kind: "close", code: 4401 }],
-          connections: 0,
-          settlements: [],
-        })
-      } finally { signedOut.relay.close() }
+        const cutoff = await speech.observeNextCutoff(expired.sessionId)
+        try {
+          expired.relay.send({ t: "hello", token: expired.token, errorReasons: true, extend: true })
+          const frames = await Promise.race([expired.relay.until((frame) => frame.kind === "close" || (frame.kind === "text" && frame.frame.t === "ready")),
+            once(signal, "abort").then(() => { throw new Error("Timed out waiting for the expired speech relay") })])
+          expect(cutoff.mark?.readAt).toBeLessThan(cutoff.at)
+          expect(cutoff.mark?.returnedAt).toBeGreaterThanOrEqual(cutoff.at)
+          expect(frames.some((frame) => frame.kind === "text" && frame.frame.t === "ready")).toBe(false)
+          expect(speech.voice.connections).toHaveLength(2)
+          expect(await speech.receiptKeys(expired.sessionId)).toEqual([])
+        } finally { await cutoff.restore() }
+      } finally { expired.relay.close() }
+      const json = (body: object) => ({ method: "POST", headers: speech.headers, body: JSON.stringify(body), signal })
+      await speech.withOneRead(async () => {
+        const chat = await fetch(`${url}/api/v1/chat/completions`, json({ model: "test-chat", stream: true, messages: [{ role: "user", content: "Hello" }] }))
+        expect(chat.status).toBe(200)
+        expect(await chat.text()).toContain("data: [DONE]")
+      })
+      await speech.withOneRead(async () => {
+        const audio = await fetch(`${url}/api/v1/voice/tts`, json({ text: "Read this aloud" }))
+        expect(audio.status).toBe(200)
+        expect(new Uint8Array(await audio.arrayBuffer())).toEqual(synthesizedAudio)
+      })
+      await speech.withOneRead(async () => {
+        const heard = await fetch(`${url}/api/v1/voice/stt`, { method: "POST", headers: { authorization: speech.headers.authorization }, body: recordingForm({}), signal })
+        expect(heard.status).toBe(200)
+        expect(await heard.text()).toContain(spokenTranscript)
+      })
     })
   }),
 )

@@ -777,14 +777,15 @@ export function cachedRelaySession(runtime: InferenceRuntime): RelaySession {
   }
   const admit = effect (id: string, window: number, afterWindow: DeferInference) => {
     const opened = ticket
-    const now = try Clock.currentTimeMillis
-    const expiresAt = nextWindowDeadline(state, window, now)
-    if (opened === undefined || !windowRequestAdmitted(state, window, expiresAt, now)) throw refused("SessionClosed")
+    if (opened === undefined) throw refused("SessionClosed")
     const { grant, socket } = try standing(opened, id, afterWindow)
-    const denied = cachedGrantRefusal(grant, now)
-    if (denied !== undefined) throw denied
     const access: CachedInference = { grant, cache, background: runtime.background, readOnly: { defer: afterWindow } }
     const rates = try speechRates()
+    const now = try Clock.currentTimeMillis
+    const denied = cachedGrantRefusal(grant, now)
+    if (denied !== undefined) throw denied
+    const expiresAt = nextWindowDeadline(state, window, now)
+    if (!windowRequestAdmitted(state, window, expiresAt, now)) throw refused("SessionClosed")
     const day = utcDayStart(now)
     if (!socket || socket.status !== "claimed") throw refused("SessionClosed")
     if (grant.allowanceAvailable === undefined || grant.creditAvailable === undefined || grant.speechUsedToday === undefined) throw refused("ServiceUnavailable")

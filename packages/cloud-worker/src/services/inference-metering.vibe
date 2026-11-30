@@ -433,7 +433,7 @@ export effect function readOnlyDispatch(access: CachedInference, key: HoldKey, q
   return { key: receipt.key, finish, beforeProviderStart: effect {
     const denied = cachedGrantRefusal(grant, try Clock.currentTimeMillis)
     if (denied === undefined) return
-    try Effect.uninterruptible(finish({ kind: "known", actual: 0 }))
+    try finish({ kind: "known", actual: 0 })
     throw denied
   } }
 }

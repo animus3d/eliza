@@ -69,7 +69,7 @@ pure val speechRouteClass: Ra::RouteClass = Ra::KeyOrSessionRoute
 
 The session request's body is either `{"consent": true}` or
 `{"consentNonce": "..."}`. The first form gives consent in the same request
-that mints the session. The database records and spends that consent under
+that mints the session. The deployment records and spends that consent under
 a fresh UUID in the mint transaction. An installed
 client can acquire the nonce at the consent route before sending the second
 form. That nonce is valid only for the account, organization and credential
@@ -103,11 +103,11 @@ devices check before they open the socket, and only its digest is kept;
 `wsUrl` is `wss://<api host>/api/v1/voice/speech/ws?sessionId=<id>`. The
 deadline is one minute away, or the credential's expiry (the `expiresAt` of
 `requestAuth`'s `Caller`) if that is sooner. Omitted consent, `false`, or a
-nonce that cannot be spent is `403 speech_consent_required`. Wrong field
-types or a body that mixes both forms are `400 invalid_request`. For an ordinary account, a day with too
-little realtime speech left for a full window is `402 allowance_exhausted`
-with `resetsAt`. The refusal leaves the consent unchanged. An approved
-complimentary account still spends its valid consent.
+missing, expired, foreign or spent nonce gives `403 speech_consent_required`.
+Wrong field types or a body that mixes both forms give `400 invalid_request`.
+For an ordinary account, a day with too little realtime speech left for a full
+window gives `402 allowance_exhausted` with `resetsAt` and leaves the consent
+unchanged. An approved complimentary account still spends its valid consent.
 
 ```quint
 type Verdict = Granted | Declined({ refusal: Refusal })
@@ -209,11 +209,10 @@ pure val pcmBytesValues = Set(0, 1920000, 1920032)
 The applicable daily allowance is checked first. An ordinary day with no
 room is `allowance_exhausted`. An unfunded hold is `insufficient_credits`.
 Complimentary approval exempts only the day cap and is checked at a fresh
-or renewed window, independently of the payment lane. Window 1 is
-admitted after the hello in the atomic operation that marks both holds
-dispatched. Its refusal ends the session before audio. Later windows renew
-10 s or less before the deadline, only for a hello with `extend` and at most
-10 in all;
+or renewed window, independently of the payment lane. Window 1 is admitted
+after the hello. Durable reservation deployments mark both holds dispatched
+in that admission. A refusal ends the session before audio. Later windows renew 10 s or less
+before the deadline, only for a hello with `extend` and at most 10 in all;
 a renewed window ends one window after it is renewed, never past the
 credential; the relay then sends `extended`. Each admission checks both full-window quotes. A recorded window counts
 in full even when its credential ends the window early. Alpha and
