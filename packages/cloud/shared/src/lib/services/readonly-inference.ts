@@ -98,7 +98,7 @@ export interface ReadonlyInferenceAccess extends ReadonlyInferenceAuthority {
 }
 export type ReadonlyInferenceDecision = ReadonlyInferenceAccess | Denial;
 
-const week = 7 * 24 * 60 * 60;
+const standingLifetimeMs = 60_000;
 const denied = (status: Status, code: string, message: string): Denial => ({
   kind: "denied",
   status,
@@ -315,6 +315,7 @@ async function refresh(
   const keys = [key, key + ":refresh"];
   const acquired = Boolean(await store.eval(lock, keys, [id]));
   let authority: ReadonlyInferenceAuthority | Denial;
+  const checkedAt = Date.now();
   if (acquired) {
     try {
       authority = await authoritative(req, lifetime, scope);
@@ -418,8 +419,11 @@ async function refresh(
     if (expiresAt > Date.now()) {
       await store.eval(publish, keys, [
         id,
-        JSON.stringify({ kind: "authorized", ...authority, expiresAt }),
-        Math.max(1, Math.min(week, Math.ceil((expiresAt - Date.now()) / 1000))),
+        JSON.stringify({ kind: "authorized", ...authority, expiresAt, checkedAt }),
+        Math.max(
+          1,
+          Math.ceil((Math.min(expiresAt, checkedAt + standingLifetimeMs) - Date.now()) / 1000),
+        ),
       ]);
       await assets;
       return;
@@ -499,7 +503,7 @@ export async function readOnlyInference(
       typeof record.message === "string"
     )
       return denied(Number(record.status) as Status, record.code, record.message);
-    const { ctx, payer, expiresAt } = record;
+    const { ctx, payer, expiresAt, checkedAt } = record;
     if (
       record.kind !== "authorized" ||
       (!isInferenceAuthContext(ctx) && !isInferenceSessionAuthContext(ctx)) ||
@@ -510,7 +514,15 @@ export async function readOnlyInference(
       !Number.isFinite(expiresAt)
     )
       return warming();
-    if (expiresAt <= Date.now()) return invalid();
+    const now = Date.now();
+    if (expiresAt <= now) return invalid();
+    if (
+      typeof checkedAt !== "number" ||
+      !Number.isSafeInteger(checkedAt) ||
+      checkedAt > now ||
+      now - checkedAt >= standingLifetimeMs
+    )
+      return warming();
     const access: ReadonlyInferenceAccess = {
       kind: "authorized",
       ctx,
@@ -519,8 +531,15 @@ export async function readOnlyInference(
       ...(isApp(record.app) ? { app: record.app } : {}),
       ...(isAffiliateBillingAttribution(record.affiliate) ? { affiliate: record.affiliate } : {}),
       ensureInferenceCurrent() {
-        if (Date.now() >= expiresAt)
+        const now = Date.now();
+        if (now >= expiresAt)
           throw new ApiError(401, "authentication_required", "Inference credential expired.");
+        if (now < checkedAt || now - checkedAt >= standingLifetimeMs)
+          throw new ApiError(
+            503,
+            "service_unavailable",
+            "Inference authorization requires refresh.",
+          );
       },
     };
     const price = unpack(result[1]);
