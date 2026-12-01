@@ -446,7 +446,7 @@ test("a dashboard guest receives live text through one read-only quota lookup be
     CEREBRAS_API_KEY: process.env.CEREBRAS_API_KEY,
   };
   try {
-    const response = await runWithCloudBindingsAsync(env, () =>
+    const response = await runWithCloudBindingsAsync(env, async () =>
       dashboard.request(
         "/",
         {

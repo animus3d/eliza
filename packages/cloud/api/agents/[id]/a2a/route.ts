@@ -462,6 +462,8 @@ async function handleChat(
     await admission.markProviderDispatched?.();
     providerDispatchStarted = true;
     const result = await streamText({
+      maxOutputTokens: estimatedOutputTokens,
+      maxRetries: 0,
       model: getLanguageModel(model),
       onError: ({ error }) => {
         streamError = error;

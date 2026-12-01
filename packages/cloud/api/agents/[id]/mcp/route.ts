@@ -545,6 +545,8 @@ export async function handleToolCall(
         thinkingBudgetTokens: effectiveThinkingBudget,
       });
       const result = await streamText({
+        maxOutputTokens: estimatedOutputTokens,
+        maxRetries: 0,
         model: getLanguageModel(model),
         onError: ({ error }) => {
           streamError = error;
