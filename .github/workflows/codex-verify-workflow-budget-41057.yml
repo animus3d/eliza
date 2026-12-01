@@ -1,0 +1,118 @@
+name: Verify the isolated Workflow budget rule from PR 41057
+on:
+  push:
+    branches:
+      - codex/verify-41057-workflow-budget-cab622
+      - codex/accept-41057-workflow-budget-cab622
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TURBO_CACHE: local:rw
+      TURBO_TELEMETRY_DISABLED: '1'
+      VITEST_MAX_WORKERS: '2'
+      SOURCE: cab622b4599cea49c4da7a46e791281e47280de5
+      SOURCE_TREE: 6fe476262ee46f0bbc1e0c9fa1bf08b9b2daffd9
+      BASELINE: 06872ab6c360e7704528ab010300bb0a231536b5
+      BASELINE_TREE: 01e2fbe76674071afb683a0d6f20b1ebde54dfd0
+      BASELINE_LEDGER: 636b50d7c5c137aa5b3d8b024f9bdf092893bfc7
+      REVIEW_FILE: spec/workflow/budget.md
+      REVIEW_KEY: 'Story: Bound workflow tokens, model calls and cost across multi-step runs / Every model call is admitted only within remaining run and step ceilings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check out the pinned source and accepted baseline
+        run: |
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^")" = "$BASELINE"
+          test "$(git rev-parse "$BASELINE^{tree}")" = "$BASELINE_TREE"
+          test "$(git rev-parse "$BASELINE:spec/lock.json")" = "$BASELINE_LEDGER"
+          git diff --exit-code "$SOURCE" HEAD -- . ':!.github/workflows/codex-verify-workflow-budget-41057.yml'
+          git diff --exit-code "$BASELINE" "$SOURCE" -- spec ":(exclude)$REVIEW_FILE"
+          git checkout --detach "$SOURCE"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git hash-object spec/lock.json)" = "$BASELINE_LEDGER"
+          printf '%s\n' "$SOURCE" "$SOURCE_TREE" "$BASELINE" "$BASELINE_LEDGER" > "$RUNNER_TEMP/pinned-source.txt"
+      - uses: ./.github/actions/setup
+        with:
+          job: verify
+      - name: Confirm exactly the one pending review
+        run: |
+          test "$(git hash-object spec/lock.json)" = "$BASELINE_LEDGER"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { readSpecs, isStd } from "./vibestack/parse.ts";
+          import { citationLookup, pending, pendingContracts, pendingKey, pendingSpecs, readReviewLock } from "./vibestack/review.ts";
+
+          const root = process.cwd();
+          const specs = readSpecs(root);
+          const lock = readReviewLock(root);
+          const locks = new Map(specs.map((spec) => [spec.file, lock.specs[spec.file] ?? {}]));
+          const citedAt = citationLookup(root);
+          const rows = specs.filter((spec) => !isStd(spec.file)).flatMap((spec) =>
+            pending(root, spec, specs, locks, citedAt).map((entry) => [spec.file, pendingKey(entry), entry.status]));
+          assert.deepStrictEqual(pendingSpecs(root, specs, lock), []);
+          assert.deepStrictEqual(pendingContracts(root, undefined, lock), []);
+          assert.deepStrictEqual(rows, [[process.env.REVIEW_FILE, process.env.REVIEW_KEY, "prose and model both changed"]]);
+          console.log(JSON.stringify(rows, null, 2));
+          JS
+      - name: Run full stock verification
+        if: github.ref == 'refs/heads/codex/verify-41057-workflow-budget-cab622'
+        timeout-minutes: 330
+        run: pnpm verify --continue=dependencies-successful --concurrency=4 2>&1 | tee "$RUNNER_TEMP/workflow-budget-verify.log"
+      - name: Build workspace dependencies for acceptance
+        if: github.ref == 'refs/heads/codex/accept-41057-workflow-budget-cab622'
+        run: node vibestack/spec.ts tasks build --continue=dependencies-successful --concurrency=4
+      - name: Run the authorized stock acceptance
+        if: github.ref == 'refs/heads/codex/accept-41057-workflow-budget-cab622'
+        timeout-minutes: 330
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git hash-object spec/lock.json)" = "$BASELINE_LEDGER"
+          pnpm accept 2>&1 | tee "$RUNNER_TEMP/workflow-budget-accept.log"
+          test "$(git diff --name-only HEAD)" = "spec/lock.json"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          import { execFileSync } from "node:child_process";
+
+          const file = process.env.REVIEW_FILE;
+          const key = process.env.REVIEW_KEY;
+          const before = JSON.parse(execFileSync("git", ["show", process.env.BASELINE + ":spec/lock.json"], { encoding: "utf8" }));
+          const after = JSON.parse(fs.readFileSync("spec/lock.json", "utf8"));
+          assert.ok(before.specs[file]?.[key] && after.specs[file]?.[key]);
+          assert.notDeepStrictEqual(before.specs[file][key], after.specs[file][key]);
+          delete before.specs[file][key];
+          delete after.specs[file][key];
+          assert.deepStrictEqual(after, before);
+          JS
+          git hash-object spec/lock.json > "$RUNNER_TEMP/accepted-ledger-blob.txt"
+      - name: Keep the authorized single-rule ledger
+        if: success() && github.ref == 'refs/heads/codex/accept-41057-workflow-budget-cab622'
+        uses: actions/upload-artifact@v7
+        with:
+          name: accepted-workflow-budget-41057-cab622
+          path: |
+            spec/lock.json
+            ${{ runner.temp }}/pinned-source.txt
+            ${{ runner.temp }}/accepted-ledger-blob.txt
+          if-no-files-found: error
+      - name: Keep stock verification output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: workflow-budget-41057-stock-log
+          path: |
+            ${{ runner.temp }}/pinned-source.txt
+            ${{ runner.temp }}/workflow-budget-verify.log
+            ${{ runner.temp }}/workflow-budget-accept.log
+          if-no-files-found: warn
