@@ -3,7 +3,7 @@ import type { SlackConversationKind, SlackConversationView, SlackConversationsPa
 import { slackInSection, slackMentionsOf, slackUnreadOf, type SlackChannelKind, type SlackSection, type SlackSeen } from "../../gen/slack__activity.effect.vibe"
 import type { SlackAccount, SlackNoAccount, SlackUserAccounts } from "./accounts.vibe"
 import { decodeSlackText } from "../text.vibe"
-import { slackMethod, slackTsMicros, slackTsOf, type SlackFailure, type SlackWeb } from "./web.vibe"
+import { SlackRefused, slackMethod, slackTsMicros, slackTsOf, type SlackFailure, type SlackWeb } from "./web.vibe"
 
 const Channel = Schema.Struct({
   id: Schema.String, name: Schema.optionalKey(Schema.String), is_im: Schema.optionalKey(Schema.Boolean), is_mpim: Schema.optionalKey(Schema.Boolean),
@@ -23,9 +23,10 @@ const Message = Schema.Struct({
 const MessagesPage = Schema.Struct({ messages: Schema.Array(Message), has_more: Schema.optionalKey(Schema.Boolean), response_metadata: Next })
 const User = Schema.Struct({
   id: Schema.String, name: Schema.optionalKey(Schema.String), real_name: Schema.optionalKey(Schema.String), deleted: Schema.optionalKey(Schema.Boolean),
-  profile: Schema.optionalKey(Schema.Struct({ real_name: Schema.optionalKey(Schema.String), display_name: Schema.optionalKey(Schema.String) })),
+  profile: Schema.optionalKey(Schema.Struct({ real_name: Schema.optionalKey(Schema.String), display_name: Schema.optionalKey(Schema.String), image_72: Schema.optionalKey(Schema.String) })),
 })
 const UsersPage = Schema.Struct({ members: Schema.Array(User), response_metadata: Next })
+const UserInfo = Schema.Struct({ user: User })
 schema Posted {
   readonly ts: string
 }
@@ -68,6 +69,8 @@ interface Counted {
 interface Cache {
   conversations?: { readonly at: number; readonly list: readonly SlackConversation[] }
   users?: { readonly at: number; readonly byId: ReadonlyMap<string, SlackUserView> }
+  /** Members `users.list` leaves out, deactivated or of another organisation, as `users.info` answered: `undefined` for one Slack does not know. */
+  readonly strangers: Map<string, SlackUserView | undefined>
   readonly counts: Map<string, Counted>
   readonly threadReplies: Map<string, number>
 }
@@ -78,6 +81,7 @@ const pageSize = 50
 const countWindow = 100
 const countLife = 300_000
 const listPages = 50
+const slackMemberId = /^[UW][A-Z0-9]{2,}$/
 const systemSubtypes = new Set(["channel_join", "channel_leave", "group_join", "group_leave", "channel_topic", "channel_purpose", "channel_name", "group_topic", "group_purpose", "group_name", "pinned_item", "unpinned_item", "bot_add", "bot_remove"])
 const sectionOf: Readonly<Record<SlackSectionName, SlackSection>> = { all: "SlackAllSection", unread: "SlackUnreadSection", mentions: "SlackMentionsSection", channels: "SlackChannelsSection", direct: "SlackDirectSection" }
 const modelKind: Readonly<Record<SlackConversationKind, SlackChannelKind>> = { channel: "SlackPublicChannel", private: "SlackPrivateChannel", direct: "SlackDirectChannel", group: "SlackGroupChannel" }
@@ -107,7 +111,8 @@ function conversationOf(channel: typeof Channel.Type): SlackConversation {
 
 function userView(user: typeof User.Type): SlackUserView {
   const realName = user.profile?.real_name ?? user.real_name ?? ""
-  return { id: user.id, name: user.profile?.display_name || user.name || realName || user.id, realName }
+  const image = user.profile?.image_72
+  return { id: user.id, name: user.profile?.display_name || user.name || realName || user.id, realName, ...(image === undefined || !image.startsWith("https://") ? {} : { image }) }
 }
 
 function slackPlain(text: string): string {
@@ -154,7 +159,7 @@ export function slackWorkspaces(web: SlackWeb, accounts: SlackUserAccounts): Sla
   const cacheOf = (accountId: string): Cache => {
     const known = caches.get(accountId)
     if (known !== undefined) return known
-    const made: Cache = { counts: new Map(), threadReplies: new Map() }
+    const made: Cache = { strangers: new Map(), counts: new Map(), threadReplies: new Map() }
     caches.set(accountId, made)
     return made
   }
@@ -197,6 +202,19 @@ export function slackWorkspaces(web: SlackWeb, accounts: SlackUserAccounts): Sla
     })
     cache.users = { at, byId }
     return byId
+  }
+
+  effect function member(accountId: string, user: string): (SlackUserView | undefined)!(SlackFailure | SlackNoAccount) {
+    const listedUser = (try directory(accountId)).get(user)
+    const cache = cacheOf(accountId)
+    if (listedUser !== undefined || cache.strangers.has(user)) return listedUser ?? cache.strangers.get(user)
+    const found = try Effect.catchIf(
+      accounts.withToken(accountId, (account) => Effect.map(call(account, "users.info", { user }, UserInfo), (answer) => userView(answer.user))),
+      (failure) => failure instanceof SlackRefused && failure.code === "user_not_found",
+      () => Effect.succeed(undefined),
+    )
+    cache.strangers.set(user, found)
+    return found
   }
 
   effect function titled(accountId: string, conversation: SlackConversation): string!! {
@@ -251,15 +269,15 @@ export function slackWorkspaces(web: SlackWeb, accounts: SlackUserAccounts): Sla
   effect function viewOf(accountId: string, cache: Cache, conversation: SlackConversation): SlackConversationView!! {
     const counted = cache.counts.get(conversation.id)
     return {
-      id: conversation.id, kind: conversation.kind, name: conversation.name, title: try titled(accountId, conversation), latestTs: counted?.latestTs ?? "", lastRead: counted?.lastRead ?? "",
+      id: conversation.id, kind: conversation.kind, name: conversation.name, ...(conversation.peer === undefined ? {} : { peer: conversation.peer }), title: try titled(accountId, conversation), latestTs: counted?.latestTs ?? "", lastRead: counted?.lastRead ?? "",
       counted: counted !== undefined && !counted.dirty, unread: counted?.unread ?? 0, unreadAtLeast: counted?.unreadAtLeast ?? false, mentions: counted?.mentions ?? 0,
       threadReplies: cache.threadReplies.get(conversation.id) ?? 0, muted: try accounts.muted(accountId, conversation.id),
     }
   }
 
   effect function nameOf(accountId: string, user: string): string!! {
-    const people = directory(accountId) catch () => new Map<string, SlackUserView>()
-    return people.get(user)?.realName || people.get(user)?.name || user
+    const person = member(accountId, user) catch () => undefined
+    return person?.realName || person?.name || user
   }
 
   effect function messageView(accountId: string, owner: string, message: SlackMessageRecord): SlackMessageView!! {
@@ -347,6 +365,10 @@ export function slackWorkspaces(web: SlackWeb, accounts: SlackUserAccounts): Sla
     lastRead: (accountId, channel) => accounts.withToken(accountId, (account) => Effect.map(call(account, "conversations.info", { channel }, ChannelInfo), (info) => info.channel.last_read ?? "0")),
     users: effect (accountId, query) => {
       const wanted = query.trim().toLowerCase()
+      if (slackMemberId.test(query.trim())) {
+        const person = try member(accountId, query.trim())
+        return person === undefined ? [] : [person]
+      }
       return [...(try directory(accountId)).values()].filter((user) => wanted === "" || user.id.toLowerCase() === wanted || user.name.toLowerCase().includes(wanted) || user.realName.toLowerCase().includes(wanted)).slice(0, 50)
     },
     userName: nameOf,

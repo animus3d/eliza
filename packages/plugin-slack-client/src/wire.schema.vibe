@@ -13,7 +13,7 @@ export const SlackSignInReturnWire = Schema.Struct({ code: Text, state: Text })
 export const SlackSignedOutWire = Schema.Struct({ ok: Schema.Literal(true), revoked: Schema.Boolean })
 
 export const SlackConversationWire = Schema.Struct({
-  id: Text, kind: SlackConversationKind, name: Text, title: Text, latestTs: Text, lastRead: Text,
+  id: Text, kind: SlackConversationKind, name: Text, peer: Schema.optionalKey(Text), title: Text, latestTs: Text, lastRead: Text,
   counted: Schema.Boolean, unread: Count, unreadAtLeast: Schema.Boolean, mentions: Count, threadReplies: Count, muted: Schema.Boolean,
 })
 export const SlackConversationsWire = Schema.Struct({ conversations: Schema.Array(SlackConversationWire), nextCursor: Schema.optionalKey(Text) })
@@ -24,7 +24,7 @@ export const SlackMessageWire = Schema.Struct({
   reactions: Schema.Array(SlackReactionWire), edited: Schema.Boolean, own: Schema.Boolean,
 })
 export const SlackMessagesWire = Schema.Struct({ messages: Schema.Array(SlackMessageWire), nextCursor: Schema.optionalKey(Text) })
-export const SlackUserWire = Schema.Struct({ id: Text, name: Text, realName: Text })
+export const SlackUserWire = Schema.Struct({ id: Text, name: Text, realName: Text, image: Schema.optionalKey(Text) })
 export const SlackUsersWire = Schema.Struct({ users: Schema.Array(SlackUserWire) })
 export const SlackSearchWire = Schema.Struct({
   matches: Schema.Array(Schema.Struct({ channel: Text, channelName: Text, ts: Text, user: Text, userName: Text, text: Text, threadTs: Schema.optionalKey(Text), permalink: Text })),

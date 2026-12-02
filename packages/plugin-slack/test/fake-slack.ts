@@ -57,6 +57,7 @@ const users = [
   { id: owner, name: "ana", real_name: "Ana Owner" },
   { id: "UBOB", name: "bob", real_name: "Bob Stone" },
   { id: "UCAT", name: "cat", real_name: "Cat Reyes" },
+  { id: "UDAN", name: "dan", real_name: "Dan Left", deleted: true },
 ];
 
 function channels(): FakeChannel[] {
@@ -254,6 +255,10 @@ export async function startFakeSlack(): Promise<FakeSlack> {
           return answer({ query: fields.query, messages: { total: matches.length, pagination: { total_count: matches.length, page: 1, per_page: 20, page_count: 1 }, matches } });
         }
         case "users.list": return answer({ members: users, response_metadata: { next_cursor: "" } });
+        case "users.info": {
+          const person = users.find((candidate) => candidate.id === fields.user);
+          return person === undefined ? reply(response, { ok: false, error: "user_not_found" }) : answer({ user: person });
+        }
         default: return reply(response, { ok: false, error: "unknown_method" }, 404);
       }
     })();

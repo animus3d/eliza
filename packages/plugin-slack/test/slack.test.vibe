@@ -339,7 +339,7 @@ describe("The owner's own Slack account (spec/slack/accounts.md, \"Story: Connec
       assert.deepEqual(heard().map((notice) => [notice.title, notice.body, notice.priority]), [["Bob Stone", "lunch?", "high"]])
       assert.deepEqual((await run(agent.accounts())).accounts.map((account) => account.accountId), ["T1"])
       slack.refuseMailbox(false)
-      slack.post("UBOB", "CGENERAL", "<@UOWNER> please review the deck")
+      slack.post("UBOB", "CGENERAL", "<@UOWNER> please review the deck <@UDAN> left and <@UNOBODY>")
       slack.post("UCAT", "CGENERAL", "a reply you took part in", "1700000200.000000")
       slack.post("UBOB", "CDESIGN", "nothing for you here")
     })
@@ -348,9 +348,10 @@ describe("The owner's own Slack account (spec/slack/accounts.md, \"Story: Connec
     try promise(async () => {
       assert.deepEqual(heard().map((notice) => [notice.title, notice.body]), [
         ["Bob Stone", "lunch?"],
-        ["Bob Stone in #general", "<@UOWNER> please review the deck"],
+        ["Bob Stone in #general", "@Ana Owner please review the deck @Dan Left left and @member"],
         ["Cat Reyes replied in a thread in #general", "a reply you took part in"],
       ])
+      assert.deepEqual([...(await run(agent.users("T1", "UDAN"))), ...(await run(agent.users("T1", "UNOBODY")))].map((person) => person.realName), ["Dan Left"])
       const activity = await run(agent.activity(0))
       assert.ok(activity.events.some((event) => event.kind === "message" && event.notice === "direct"))
       assert.ok((await run(agent.activity(999_999_999_999_999))).events.some((event) => event.kind === "message" && event.notice === "direct"))

@@ -90,7 +90,10 @@ group message, then a mention of the owner, then a reply in a thread the
 owner wrote in. No notice is raised for the owner's own message, a system
 notice, a muted conversation, the conversation the owner has open, or a
 message not newer than the last one seen in that conversation, so each
-message is told once.
+message is told once. The notice reads each member the message mentions
+by their name in the workspace's directory, or as Slack names a member the
+directory leaves out, deactivated or of another organisation, and never by
+their member id.
 
 ```quint
 type SlackNoticeKind = SlackNoNotice | SlackDirectNotice | SlackMentionNotice | SlackThreadNotice
